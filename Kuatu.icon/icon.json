@@ -1,0 +1,54 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:1.00000,0.84400,0.42200,1.00000",
+      "extended-srgb:0.99400,0.60400,0.13700,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "name": "Floppy",
+          "image-name": "Floppy.svg",
+          "glass": false
+        },
+        {
+          "name": "Watcher",
+          "image-name": "Watcher.svg",
+          "glass": false
+        },
+        {
+          "name": "Computer",
+          "image-name": "Computer.svg",
+          "glass": false
+        },
+        {
+          "name": "Drives",
+          "image-name": "Drives.svg",
+          "glass": false
+        },
+        {
+          "name": "Cord",
+          "image-name": "Cord.svg",
+          "glass": false
+        }
+      ],
+      "name": "Junk pile",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.3
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

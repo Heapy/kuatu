@@ -1,0 +1,16 @@
+{
+  "fill": { "automatic-gradient": "extended-srgb:0.12000,0.06500,0.30000,1.00000" },
+  "groups": [
+    {
+      "layers": [
+        { "image-name": "Orbit.svg", "name": "Orbit" },
+        { "image-name": "Eye.svg", "name": "Eye" },
+        { "image-name": "Star.svg", "name": "Star" }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.25 },
+      "specular": "inside",
+      "translucency": { "enabled": true, "value": 0.12 }
+    }
+  ],
+  "supported-platforms": { "squares": "shared" }
+}

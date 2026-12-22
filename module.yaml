@@ -1,0 +1,25 @@
+product:
+  type: macos/app
+  platforms: [macosArm64]
+
+repositories:
+  - id: mavenLocal
+    url: mavenLocal
+
+settings:
+  native:
+    entryPoint: io.heapy.kuatu.main
+  kotlin:
+    version: 2.5.0
+    serialization: enabled
+    compilerPlugins:
+      - id: io.heapy.kinetica.compiler
+        dependency: io.heapy.kinetica:kinetica-compiler:0.5.0-kuatu.6-local
+    optIns:
+      - kotlinx.cinterop.ExperimentalForeignApi
+      - kotlinx.cinterop.BetaInteropApi
+
+dependencies:
+  - io.heapy.kinetica:kinetica-appkit:0.5.0-kuatu.6-local
+  - org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0
+  - $kotlin.serialization.json

@@ -1,0 +1,788 @@
+diff --git a/common.module-template.yaml b/common.module-template.yaml
+index 53f5741..7895d92 100644
+--- a/common.module-template.yaml
++++ b/common.module-template.yaml
+@@ -3,15 +3,15 @@ settings:
+     # Keep published libraries compatible with the documented Java 21 consumers.
+     release: 21
+   kotlin:
+-    version: 2.4.10
+-    languageVersion: 2.4
+-    apiVersion: 2.4
+-    serialization: json
++    version: 2.5.0
++    languageVersion: 2.5
++    apiVersion: 2.5
++    serialization: enabled
+     freeCompilerArgs:
+       - -Xexpect-actual-classes
+     compilerPlugins:
+       - id: io.heapy.kinetica.compiler
+-        dependency: io.heapy.kinetica:kinetica-compiler:0.4.0
++        dependency: io.heapy.kinetica:kinetica-compiler:0.5.0-kuatu.6-local
+ 
+ plugins:
+   kinetica-compiler-local: enabled
+@@ -32,8 +32,8 @@ dependencies:
+   # of @Serializable types like Role implement kotlinx.serialization's SerializerFactory — so
+   # consumers must get them on the compile classpath. Without `exported` the toolchain publishes
+   # every dependency as runtime-scoped, and a Gradle consumer cannot compile against Kinetica.
+-  - org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1: exported
+-  - org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0: exported
++  - org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0: exported
++  - $kotlin.serialization.json: exported
+ 
+ test-dependencies:
+-  - org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1
++  - org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0
+diff --git a/kinetica-appkit/src/OutlineTable.kt b/kinetica-appkit/src/OutlineTable.kt
+index 73f6e46..de8b9ae 100644
+--- a/kinetica-appkit/src/OutlineTable.kt
++++ b/kinetica-appkit/src/OutlineTable.kt
+@@ -15,6 +15,8 @@ public data class OutlineColumn(
+     val width: Double = 120.0,
+     val minWidth: Double = 70.0,
+     val numeric: Boolean = false,
++    val truncateMiddle: Boolean = false,
++    val flexible: Boolean = false,
+ )
+ 
+ @Serializable
+@@ -46,6 +48,8 @@ public data class OutlineTableModel(
+     val expandedKeys: Set<String> = emptySet(),
+     val selectedKey: String? = null,
+     val sort: OutlineSort? = null,
++    /** A non-null set opts into multiple selection and supersedes selectedKey. */
++    val selectedKeys: Set<String>? = null,
+ ) {
+     public fun validate() {
+         require(columns.isNotEmpty()) { "An outline table needs at least one column" }
+@@ -69,7 +73,10 @@ public data class OutlineTableModel(
+ }
+ 
+ public sealed interface OutlineTableEvent {
+-    public data class SelectionChanged(val key: String?) : OutlineTableEvent
++    public data class SelectionChanged(
++        val key: String?,
++        val keys: Set<String> = setOfNotNull(key),
++    ) : OutlineTableEvent
+     public data class ExpansionChanged(val key: String, val expanded: Boolean) : OutlineTableEvent
+     public data class SortChanged(val sort: OutlineSort) : OutlineTableEvent
+ }
+diff --git a/kinetica-appkit/src@macosArm64/AppKitKineticaApp.kt b/kinetica-appkit/src@macosArm64/AppKitKineticaApp.kt
+index 62b255f..7500135 100644
+--- a/kinetica-appkit/src@macosArm64/AppKitKineticaApp.kt
++++ b/kinetica-appkit/src@macosArm64/AppKitKineticaApp.kt
+@@ -23,7 +23,8 @@ import platform.AppKit.NSBezelStyleRounded
+ import platform.AppKit.NSAccessibilityPopUpButtonRole
+ import platform.AppKit.NSColor
+ import platform.AppKit.NSFont
+-import platform.AppKit.NSLayoutAttributeWidth
++import platform.AppKit.NSLayoutAttributeLeading
++import platform.AppKit.NSLayoutAttributeTop
+ import platform.AppKit.NSLayoutConstraint
+ import platform.AppKit.NSButton
+ import platform.AppKit.NSControl
+@@ -248,7 +249,7 @@ internal class AppKitHostAdapter(
+                 )
+                 setSpacing(8.0)
+                 setDetachesHiddenViews(false)
+-                if (node.tag == "column") setAlignment(NSLayoutAttributeWidth)
++                setAlignment(if (node.tag == "column") NSLayoutAttributeLeading else NSLayoutAttributeTop)
+             }
+             "button" -> makeButton(node)
+             "checkbox" -> makeCheckbox(node)
+@@ -376,6 +377,7 @@ internal class AppKitHostAdapter(
+         customWidgets[view]?.let {
+             require(node.children.isEmpty()) { "Custom host ${node.tag} must be a leaf" }
+             it.update(node)
++            return
+         }
+         if (view is AppKitOutlineTable) bindOutline(view, node)
+         if (view is AppKitChoice) bindChoice(view, node)
+@@ -405,9 +407,12 @@ internal class AppKitHostAdapter(
+     }
+ 
+     override fun teardownHost(view: NSView, node: HostNode) {
+-        customWidgets.remove(view)?.dispose()
+         for (name in listOf("width", "height", "minWidth", "minHeight")) sizeConstraints.remove(view to name)?.setActive(false)
+         (view as? NSControl)?.let(dispatcher::unregister)
++        customWidgets.remove(view)?.let {
++            it.dispose()
++            return
++        }
+         if (view is AppKitOutlineTable) {
+             outlineEvents.remove(view)
+             outlineModels.remove(view)
+diff --git a/kinetica-appkit/src@macosArm64/AppKitOutlineTable.kt b/kinetica-appkit/src@macosArm64/AppKitOutlineTable.kt
+index 11992c4..37057b6 100644
+--- a/kinetica-appkit/src@macosArm64/AppKitOutlineTable.kt
++++ b/kinetica-appkit/src@macosArm64/AppKitOutlineTable.kt
+@@ -6,6 +6,7 @@ import kotlinx.cinterop.ObjCSignatureOverride
+ import kotlinx.cinterop.useContents
+ import platform.AppKit.*
+ import platform.Foundation.NSIndexSet
++import platform.Foundation.NSMutableIndexSet
+ import platform.Foundation.NSMakePoint
+ import platform.Foundation.NSMakeRange
+ import platform.Foundation.NSMakeRect
+@@ -14,8 +15,11 @@ import platform.Foundation.NSSortDescriptor
+ import platform.darwin.NSObject
+ 
+ /** Native scrolling and row reuse keep widget allocation proportional to the viewport. */
+-internal class AppKitOutlineTable(onEvent: (OutlineTableEvent) -> Unit) : NSScrollView(NSMakeRect(0.0, 0.0, 800.0, 400.0)) {
+-    val controller = OutlineController(onEvent)
++public class AppKitOutlineTable(onEvent: (OutlineTableEvent) -> Unit) : NSScrollView(NSMakeRect(0.0, 0.0, 800.0, 400.0)) {
++    internal val controller = OutlineController(onEvent)
++    public var interactions: OutlineInteractions?
++        get() = controller.outline.interactions
++        set(value) { controller.outline.interactions = value }
+     val outline: NSOutlineView get() = controller.outline
+     private var lastModel: OutlineTableModel? = null
+ 
+@@ -31,24 +35,36 @@ internal class AppKitOutlineTable(onEvent: (OutlineTableEvent) -> Unit) : NSScro
+     }
+ 
+     fun update(model: OutlineTableModel) {
+-        if (lastModel == model) return
++        val previous = lastModel
++        if (previous == model) return
+         model.validate()
+         val position = contentView().bounds.useContents { origin.x to origin.y }
+         val topRow = outline.rowAtPoint(NSMakePoint(0.0, position.second))
+         val anchor = (outline.itemAtRow(topRow) as? OutlineItem)?.row?.key
+         val offset = if (topRow >= 0) position.second - outline.rectOfRow(topRow).useContents { origin.y } else 0.0
+-        controller.update(model)
++        val reloaded = controller.update(model)
+         layoutSubtreeIfNeeded()
+-        val anchorRow = anchor?.let(controller.items::get)?.let(outline::rowForItem) ?: -1
+-        val y = if (anchorRow >= 0) outline.rectOfRow(anchorRow).useContents { origin.y } + offset else position.second
+-        contentView().scrollToPoint(NSMakePoint(position.first, y))
+-        reflectScrolledClipView(contentView())
++        // Restoring an unchanged anchor interrupts AppKit's keyboard scroll.
++        if (reloaded || previous?.expandedKeys != model.expandedKeys) {
++            val anchorRow = anchor?.let(controller.items::get)?.let(outline::rowForItem) ?: -1
++            val y = if (anchorRow >= 0) outline.rectOfRow(anchorRow).useContents { origin.y } + offset else position.second
++            contentView().scrollToPoint(NSMakePoint(position.first, y))
++            reflectScrolledClipView(contentView())
++        }
++        // Selection feedback can arrive before AppKit has brought the new row into view.
++        if (previous != null && window?.firstResponder === outline && previous.selection != model.selection) {
++            val key = (model.selection - previous.selection).singleOrNull() ?: model.selection.singleOrNull()
++            val index = key?.let(controller.items::get)?.let(outline::rowForItem) ?: -1
++            if (index >= 0) outline.scrollRowToVisible(index)
++        }
+         lastModel = model
+     }
+ 
+     fun dispose() = controller.dispose()
+ }
+ 
++private val OutlineTableModel.selection: Set<String> get() = selectedKeys ?: setOfNotNull(selectedKey)
++
+ internal class OutlineItem(var row: OutlineRow) : NSObject() {
+     var children: List<OutlineItem> = emptyList()
+ }
+@@ -56,7 +72,7 @@ internal class OutlineItem(var row: OutlineRow) : NSObject() {
+ internal class OutlineController(
+     private var onEvent: ((OutlineTableEvent) -> Unit)?,
+ ) : NSObject(), NSOutlineViewDataSourceProtocol, NSOutlineViewDelegateProtocol {
+-    val outline = NSOutlineView()
++    val outline = InteractiveOutline()
+     val items = mutableMapOf<String, OutlineItem>()
+     private var roots: List<OutlineItem> = emptyList()
+     private var model: OutlineTableModel? = null
+@@ -79,10 +95,11 @@ internal class OutlineController(
+         outline.setColumnAutoresizingStyle(NSTableViewNoColumnAutoresizing)
+         outline.setRowHeight(26.0)
+         outline.setIndentationPerLevel(16.0)
++        outline.setAutoresizesOutlineColumn(false)
+         outline.setStronglyReferencesItems(true)
+     }
+ 
+-    fun update(next: OutlineTableModel) {
++    fun update(next: OutlineTableModel): Boolean {
+         val previous = model
+         applying = true
+         try {
+@@ -121,17 +138,26 @@ internal class OutlineController(
+             }
+             restoreExpansion(roots)
+             items.keys.retainAll(retained)
+-            val selectedRow = next.selectedKey?.let(items::get)?.let(outline::rowForItem) ?: -1
+-            if (selectedRow != outline.selectedRow) {
+-                if (selectedRow < 0) outline.deselectAll(null)
+-                else outline.selectRowIndexes(NSIndexSet.indexSetWithIndex(selectedRow.toULong()), false)
++            val multiple = next.selectedKeys != null
++            if (outline.allowsMultipleSelection != multiple) outline.setAllowsMultipleSelection(multiple)
++            val keys = next.selection
++            if (keys != outline.selectedKeys()) {
++                val indexes = NSMutableIndexSet()
++                for (key in keys) {
++                    val index = items[key]?.let(outline::rowForItem) ?: continue
++                    if (index >= 0) indexes.addIndex(index.toULong())
++                }
++                outline.selectRowIndexes(indexes, false)
++            }
++            if (columnsChanged || previous.sort != next.sort) {
++                outline.setSortDescriptors(next.sort?.let { listOf(NSSortDescriptor(it.column, it.ascending)) } ?: emptyList<Any>())
+             }
+-            outline.setSortDescriptors(next.sort?.let { listOf(NSSortDescriptor(it.column, it.ascending)) } ?: emptyList<Any>())
+             if (!structureChanged && !columnsChanged && previous.rows != next.rows) {
+                 val visible = outline.rowsInRect(outline.visibleRect)
+                 val indexes = visible.useContents { NSIndexSet.indexSetWithIndexesInRange(NSMakeRange(location, length)) }
+                 outline.reloadDataForRowIndexes(indexes, NSIndexSet.indexSetWithIndexesInRange(NSMakeRange(0u, next.columns.size.toULong())))
+             }
++            return structureChanged || columnsChanged
+         } finally {
+             applying = false
+         }
+@@ -142,12 +168,14 @@ internal class OutlineController(
+         for (column in previous) {
+             column.identifier?.let { columnWidths[it] = column.width }
+         }
++        outline.setColumnAutoresizingStyle(if (columns.any { it.flexible }) NSTableViewUniformColumnAutoresizingStyle else NSTableViewNoColumnAutoresizing)
+         val replacements = columns.map { definition ->
+             val column = NSTableColumn(definition.id)
+             column.setTitle(definition.title)
+             column.setMinWidth(definition.minWidth)
+             column.setWidth(columnWidths[definition.id] ?: definition.width)
+-            column.setResizingMask(NSTableColumnUserResizingMask)
++            column.setResizingMask(if (definition.flexible) NSTableColumnUserResizingMask or NSTableColumnAutoresizingMask
++                else NSTableColumnUserResizingMask)
+             column.setSortDescriptorPrototype(NSSortDescriptor(definition.id, !definition.numeric))
+             outline.addTableColumn(column)
+             column
+@@ -177,6 +205,7 @@ internal class OutlineController(
+         view.textField?.apply {
+             setFont(if (definition.numeric) NSFont.monospacedDigitSystemFontOfSize(12.0, NSFontWeightRegular) else NSFont.systemFontOfSize(13.0))
+             setAlignment(if (definition.numeric) NSTextAlignmentRight else NSTextAlignmentLeft)
++            setLineBreakMode(if (definition.truncateMiddle) NSLineBreakByTruncatingMiddle else NSLineBreakByTruncatingTail)
+             setStringValue(cell.text)
+             setTextColor(if (cell.secondary) NSColor.secondaryLabelColor else NSColor.labelColor)
+             setAccessibilityLabel("${definition.title}: ${cell.text}")
+@@ -218,8 +247,8 @@ internal class OutlineController(
+ 
+     override fun outlineViewSelectionDidChange(notification: NSNotification) {
+         if (applying) return
+-        val key = (outline.itemAtRow(outline.selectedRow) as? OutlineItem)?.row?.key
+-        onEvent?.invoke(OutlineTableEvent.SelectionChanged(key))
++        val selected = outline.selectedKeys()
++        onEvent?.invoke(OutlineTableEvent.SelectionChanged(selected.firstOrNull(), selected))
+     }
+ 
+     override fun outlineViewItemDidExpand(notification: NSNotification) = expansionChanged(notification, true)
+@@ -231,10 +260,15 @@ internal class OutlineController(
+         onEvent?.invoke(OutlineTableEvent.ExpansionChanged(key, expanded))
+     }
+ 
++    @ObjCSignatureOverride
++    override fun outlineView(outlineView: NSOutlineView, pasteboardWriterForItem: Any): NSPasteboardWritingProtocol? =
++        outline.dragWriter((pasteboardWriterForItem as OutlineItem).row.key)
++
+     private fun children(item: Any?): List<OutlineItem> = if (item == null) roots else (item as OutlineItem).children
+ 
+     fun dispose() {
+         onEvent = null
++        outline.interactions = null
+         outline.setDelegate(null)
+         outline.setDataSource(null)
+         roots = emptyList()
+diff --git a/kinetica-appkit/src@macosArm64/InteractiveOutline.kt b/kinetica-appkit/src@macosArm64/InteractiveOutline.kt
+new file mode 100644
+index 0000000..2305dec
+--- /dev/null
++++ b/kinetica-appkit/src@macosArm64/InteractiveOutline.kt
+@@ -0,0 +1,140 @@
++@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.BetaInteropApi::class)
++
++package io.heapy.kinetica.appkit
++
++import kotlinx.cinterop.ObjCAction
++import platform.AppKit.*
++import platform.QuartzCore.*
++import platform.Foundation.*
++import platform.darwin.NSObject
++
++public enum class OutlineShortcut { Delete, Copy, Return, CommandReturn }
++
++public class OutlineCommand(
++    val title: String,
++    val symbol: String? = null,
++    val shortcut: OutlineShortcut? = null,
++    val enabled: Boolean = true,
++    val perform: () -> Unit,
++)
++
++/** Commands are resolved synchronously against the native selection, before the next render. */
++public class OutlineInteractions(
++    val commands: (Set<String>) -> List<OutlineCommand> = { emptyList() },
++    val dragWriter: (String) -> NSPasteboardWritingProtocol? = { null },
++    val acceptedTypes: List<String> = emptyList(),
++    val canDrop: (NSDraggingInfoProtocol) -> Boolean = { false },
++    val drop: (NSDraggingInfoProtocol) -> Boolean = { false },
++)
++
++internal class InteractiveOutline : NSOutlineView(NSMakeRect(0.0, 0.0, 800.0, 400.0)) {
++    var interactions: OutlineInteractions? = null
++        set(value) {
++            field = value
++            unregisterDraggedTypes()
++            if (value != null) {
++                if (value.acceptedTypes.isNotEmpty()) registerForDraggedTypes(value.acceptedTypes)
++                setVerticalMotionCanBeginDrag(true)
++                setDraggingSourceOperationMask(NSDragOperationCopy, true)
++                setDraggingSourceOperationMask(NSDragOperationNone, false)
++            }
++            setTarget(if (value == null) null else this)
++            setDoubleAction(if (value == null) null else NSSelectorFromString("activateRow:"))
++        }
++
++    fun dragWriter(key: String) = interactions?.dragWriter?.invoke(key)
++
++    // A table-wide drop accepts both row and blank-space hits, without an insertion index.
++    private var acceptingDrop = false
++
++    override fun draggingEntered(sender: NSDraggingInfoProtocol): ULong {
++        acceptingDrop = interactions?.canDrop?.invoke(sender) == true
++        if (acceptingDrop) {
++            enclosingScrollView?.apply {
++                wantsLayer = true
++                layer?.borderColor = NSColor.controlAccentColor.CGColor
++                layer?.borderWidth = 2.0
++            }
++        }
++        return draggingUpdated(sender)
++    }
++
++    override fun draggingUpdated(sender: NSDraggingInfoProtocol): ULong =
++        if (acceptingDrop) NSDragOperationCopy else NSDragOperationNone
++
++    override fun draggingExited(sender: NSDraggingInfoProtocol?) {
++        if (acceptingDrop) enclosingScrollView?.layer?.borderWidth = 0.0
++        acceptingDrop = false
++    }
++
++    override fun prepareForDragOperation(sender: NSDraggingInfoProtocol) = acceptingDrop
++
++    override fun performDragOperation(sender: NSDraggingInfoProtocol): Boolean {
++        draggingExited(sender)
++        return interactions?.drop?.invoke(sender) == true
++    }
++
++    fun selectedKeys(): Set<String> = buildSet {
++        val indexes = selectedRowIndexes
++        var index = indexes.firstIndex
++        while (index < numberOfRows.toULong()) {
++            (itemAtRow(index.toLong()) as? OutlineItem)?.let { add(it.row.key) }
++            index = indexes.indexGreaterThanIndex(index)
++        }
++    }
++
++    private fun perform(shortcut: OutlineShortcut): Boolean {
++        val command = interactions?.commands?.invoke(selectedKeys())?.firstOrNull { it.shortcut == shortcut }
++            ?: return false
++        if (command.enabled) command.perform()
++        return true
++    }
++
++    @ObjCAction fun activateRow(sender: NSObject?) {
++        if (clickedRow >= 0) perform(OutlineShortcut.Return)
++    }
++
++    private fun shortcut(event: NSEvent): Boolean {
++        if (interactions == null || window?.firstResponder !== this) return false
++        val flags = event.modifierFlags
++        if ((flags and (NSEventModifierFlagOption or NSEventModifierFlagControl or NSEventModifierFlagShift)) != 0uL) return false
++        val command = flags and NSEventModifierFlagCommand != 0uL
++        return when (event.keyCode.toInt()) {
++            51, 117 -> perform(OutlineShortcut.Delete)
++            36, 76 -> perform(if (command) OutlineShortcut.CommandReturn else OutlineShortcut.Return)
++            else -> command && event.charactersIgnoringModifiers == "c" && perform(OutlineShortcut.Copy)
++        }
++    }
++
++    override fun performKeyEquivalent(event: NSEvent): Boolean = shortcut(event) || super.performKeyEquivalent(event)
++    override fun keyDown(event: NSEvent) {
++        if (!shortcut(event)) super.keyDown(event)
++    }
++
++    override fun menuForEvent(event: NSEvent): NSMenu? {
++        val actions = interactions ?: return super.menuForEvent(event)
++        val index = rowAtPoint(convertPoint(event.locationInWindow, fromView = null))
++        if (index < 0) return null
++        window?.makeFirstResponder(this)
++        if (!isRowSelected(index)) selectRowIndexes(NSIndexSet.indexSetWithIndex(index.toULong()), false)
++        val commands = actions.commands(selectedKeys())
++        if (commands.isEmpty()) return null
++        return NSMenu().also { menu ->
++            menu.autoenablesItems = false
++            for (command in commands) {
++                val item = CommandItem(command)
++                menu.addItem(item)
++            }
++        }
++    }
++}
++
++private class CommandItem(private val command: OutlineCommand) :
++    NSMenuItem(command.title, NSSelectorFromString("invokeCommand:"), "") {
++    init {
++        target = this
++        setEnabled(command.enabled)
++        command.symbol?.let { image = NSImage.imageWithSystemSymbolName(it, null) }
++    }
++    @ObjCAction fun invokeCommand(sender: NSObject?) { if (command.enabled) command.perform() }
++}
+diff --git a/kinetica-appkit/test/AppKitOutlineTableTest.kt b/kinetica-appkit/test/AppKitOutlineTableTest.kt
+index 8f2180a..0ebbb88 100644
+--- a/kinetica-appkit/test/AppKitOutlineTableTest.kt
++++ b/kinetica-appkit/test/AppKitOutlineTableTest.kt
+@@ -12,6 +12,124 @@ import kotlin.test.*
+ import kotlin.time.TimeSource
+ 
+ class AppKitOutlineTableTest {
++    @Test
++    fun disclosuresKeepColumnPositionsAndUserWidths() {
++        val table = AppKitOutlineTable { }
++        val window = window()
++        window.contentView = table
++        try {
++            val model = OutlineTableModel(
++                columns + OutlineColumn("path", "Location", 300.0, flexible = true),
++                listOf(row("parent", children = List(40) { row("child-$it") })),
++            )
++            val outline = table.outline
++            fun positions(): List<Pair<Double, Double>> {
++                window.layoutIfNeeded()
++                outline.layoutSubtreeIfNeeded()
++                return model.columns.indices.map { outline.rectOfColumn(it.toLong()).useContents { origin.x to size.width } }
++            }
++            table.update(model)
++            positions()
++            (outline.tableColumns.first() as NSTableColumn).setWidth(231.0)
++            val initial = positions()
++            repeat(2) {
++                outline.expandItem(table.controller.items.getValue("parent"))
++                table.update(model.copy(expandedKeys = setOf("parent")))
++                assertEquals(41, outline.numberOfRows)
++                assertEquals(initial, positions())
++                table.update(model)
++                assertEquals(1, outline.numberOfRows)
++                assertEquals(initial, positions())
++            }
++        } finally { table.dispose(); window.close() }
++    }
++
++    @Test
++    fun selectionFeedbackRevealsOffscreenRowsButRefreshPreservesManualScroll() {
++        var selection = emptySet<String>()
++        val table = AppKitOutlineTable { if (it is OutlineTableEvent.SelectionChanged) selection = it.keys }
++        val window = window()
++        window.contentView = table
++        try {
++            val model = OutlineTableModel(columns, List(50) { row("$it") }, selectedKeys = selection)
++            val outline = table.outline
++            table.update(model)
++            window.layoutIfNeeded()
++            window.makeFirstResponder(outline)
++            // AppKit can send selection feedback before scrolling to its new row.
++            fun select(index: Long) {
++                outline.selectRowIndexes(NSIndexSet.indexSetWithIndex(index.toULong()), false)
++                assertEquals(setOf("$index"), selection)
++                table.update(model.copy(selectedKeys = selection))
++                assertTrue(NSContainsRect(outline.visibleRect, outline.rectOfRow(index)), "Row $index is clipped")
++            }
++            select(45)
++            select(0)
++            outline.scrollRowToVisible(49)
++            val offset = table.contentView().bounds.useContents { origin.y }
++            assertTrue(offset > 0)
++            table.update(model.copy(selectedKeys = selection, rows = model.rows.map { row(it.key, "2.0%") }))
++            assertEquals(offset, table.contentView().bounds.useContents { origin.y })
++        } finally { table.dispose(); window.close() }
++    }
++
++    @Test
++    fun arrowKeysKeepTheActiveRowVisibleAfterSelectionFeedback() {
++        var selection = setOf("0")
++        val table = AppKitOutlineTable { if (it is OutlineTableEvent.SelectionChanged) selection = it.keys }
++        val window = window()
++        window.contentView = table
++        try {
++            val model = OutlineTableModel(columns, List(50) { row("$it") }, selectedKeys = selection)
++            val outline = table.outline
++            table.update(model)
++            window.layoutIfNeeded()
++            window.makeFirstResponder(outline)
++            fun arrow(down: Boolean, expected: Long, extend: Boolean = false) {
++                val text = (if (down) NSDownArrowFunctionKey else NSUpArrowFunctionKey).toInt().toChar().toString()
++                val event = NSEvent.keyEventWithType(
++                    NSEventTypeKeyDown, NSMakePoint(0.0, 0.0), if (extend) NSEventModifierFlagShift else 0uL,
++                    0.0, window.windowNumber, null, text, text, false, if (down) 125u else 126u,
++                )
++                outline.keyDown(requireNotNull(event))
++                assertContains(selection, expected.toString())
++                table.update(model.copy(selectedKeys = selection))
++                val top = outline.visibleRect.useContents { origin.y }
++                val bottom = outline.visibleRect.useContents { origin.y + size.height }
++                outline.rectOfRow(expected).useContents {
++                    assertTrue(origin.y >= top && origin.y + size.height <= bottom,
++                        "Row $expected at ${origin.y}..${origin.y + size.height} outside $top..$bottom")
++                }
++            }
++            for (index in 1L..25L) arrow(true, index)
++            for (index in 26L..28L) arrow(true, index, extend = true)
++            assertEquals(4, selection.size)
++            for (index in 27L downTo 25L) arrow(false, index, extend = true)
++            for (index in 24L downTo 0L) arrow(false, index)
++        } finally { table.dispose(); window.close() }
++    }
++
++    @Test
++    fun multipleSelectionFollowsKeysAcrossReorderAndRemovals() {
++        val events = mutableListOf<OutlineTableEvent>()
++        val table = AppKitOutlineTable(events::add)
++        val window = window()
++        window.contentView = table
++        try {
++            val model = OutlineTableModel(columns, listOf(row("a"), row("b"), row("c")), selectedKeys = setOf("a", "c"))
++            table.update(model)
++            assertEquals(setOf("a", "c"), table.controller.outline.selectedKeys())
++            table.update(model.copy(rows = listOf(row("b"), row("c"))))
++            assertEquals(setOf("c"), table.controller.outline.selectedKeys())
++            assertTrue(events.isEmpty())
++            table.outline.selectRowIndexes(NSIndexSet.indexSetWithIndex(0u), true)
++            assertEquals(setOf("b", "c"), (events.last() as OutlineTableEvent.SelectionChanged).keys)
++            table.update(model.copy(selectedKeys = null, selectedKey = "a"))
++            assertFalse(table.outline.allowsMultipleSelection)
++            assertEquals(setOf("a"), table.controller.outline.selectedKeys())
++        } finally { table.dispose(); window.close() }
++    }
++
+     private val columns = listOf(OutlineColumn("name", "Process", 280.0), OutlineColumn("cpu", "CPU", numeric = true))
+     private fun row(key: String, value: String = "1.0%", children: List<OutlineRow> = emptyList()) =
+         OutlineRow(key, mapOf("name" to OutlineCell(key), "cpu" to OutlineCell(value)), children)
+diff --git a/kinetica-application/module.yaml b/kinetica-application/module.yaml
+index 61235e4..56415bd 100644
+--- a/kinetica-application/module.yaml
++++ b/kinetica-application/module.yaml
+@@ -1,6 +1,6 @@
+ product:
+   type: kmp/lib
+-  platforms: [jvm, js, macosArm64]
++  platforms: [jvm, macosArm64]
+ 
+ apply:
+   - //common.module-template.yaml
+diff --git a/kinetica-compiler/module.yaml b/kinetica-compiler/module.yaml
+index cf5c8e7..a9c6043 100644
+--- a/kinetica-compiler/module.yaml
++++ b/kinetica-compiler/module.yaml
+@@ -15,18 +15,18 @@ settings:
+     # load the toolchain's default Java 21 bytecode and fails with UnsupportedClassVersionError.
+     release: 17
+   kotlin:
+-    version: 2.4.10
+-    languageVersion: 2.4
+-    apiVersion: 2.4
++    version: 2.5.0
++    languageVersion: 2.5
++    apiVersion: 2.5
+     optIns:
+       - org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
+       - org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+ 
+ dependencies:
+-  - org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.10: compile-only
++  - org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0: compile-only
+ 
+ test-dependencies:
+   - ../kinetica-runtime
+-  - org.jetbrains.kotlin:kotlin-compiler-embeddable:2.4.10
++  - org.jetbrains.kotlin:kotlin-compiler-embeddable:2.5.0
+ 
+ description: "Kinetica compiler-plugin contract module for K2 responsibilities and generated metadata."
+diff --git a/kinetica-compiler/src/CompilerContract.kt b/kinetica-compiler/src/CompilerContract.kt
+index 5a50e90..0edeafd 100644
+--- a/kinetica-compiler/src/CompilerContract.kt
++++ b/kinetica-compiler/src/CompilerContract.kt
+@@ -2,7 +2,7 @@ package io.heapy.kinetica.compiler
+ 
+ public object KineticaCompilerContract {
+     public const val pluginId: String = "io.heapy.kinetica.compiler"
+-    public const val pluginVersion: String = "0.4.0"
++    public const val pluginVersion: String = "0.5.0-kuatu.6-local"
+     public const val optionModuleId: String = "moduleId"
+     public const val optionServerSourceSet: String = "serverSourceSet"
+     public const val optionClientSourceSet: String = "clientSourceSet"
+diff --git a/kinetica-compiler/src/KineticaCommandLineProcessor.kt b/kinetica-compiler/src/KineticaCommandLineProcessor.kt
+index 805fb5a..472627f 100644
+--- a/kinetica-compiler/src/KineticaCommandLineProcessor.kt
++++ b/kinetica-compiler/src/KineticaCommandLineProcessor.kt
+@@ -6,7 +6,8 @@ import org.jetbrains.kotlin.compiler.plugin.CliOptionProcessingException
+ import org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor
+ import org.jetbrains.kotlin.config.CompilerConfiguration
+ import org.jetbrains.kotlin.config.CompilerConfigurationKey
+-import org.jetbrains.kotlin.config.useLightTree
++import org.jetbrains.kotlin.config.ParserMode
++import org.jetbrains.kotlin.config.parserMode
+ 
+ public object KineticaConfigurationKeys {
+     public val moduleId: CompilerConfigurationKey<String> =
+@@ -113,7 +114,7 @@ public class KineticaCommandLineProcessor : CommandLineProcessor {
+                     // Must happen at option-processing time: the phased pipelines decide how
+                     // to materialize source files before plugin registrars run. Only the JVM
+                     // pipeline supports PSI sources; on JS this option must stay unset.
+-                    configuration.useLightTree = false
++                    configuration.parserMode = ParserMode.Psi
+                 }
+             }
+             else -> throw CliOptionProcessingException("Unknown Kinetica compiler option: ${option.optionName}")
+diff --git a/kinetica-compiler/src/KineticaCompilerRegistrar.kt b/kinetica-compiler/src/KineticaCompilerRegistrar.kt
+index 222ae8d..8ff4a83 100644
+--- a/kinetica-compiler/src/KineticaCompilerRegistrar.kt
++++ b/kinetica-compiler/src/KineticaCompilerRegistrar.kt
+@@ -1,11 +1,13 @@
+ package io.heapy.kinetica.compiler
+ 
++import org.jetbrains.kotlin.K1Deprecation
+ import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+ import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
+ import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+ import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
+ import org.jetbrains.kotlin.config.CommonConfigurationKeys
+ import org.jetbrains.kotlin.config.CompilerConfiguration
++import org.jetbrains.kotlin.config.MessageCollectorAccess
+ import org.jetbrains.kotlin.extensions.ProcessSourcesBeforeCompilingExtension
+ import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrarAdapter
+ 
+@@ -57,6 +59,7 @@ public class KineticaCompilerRegistrar : CompilerPluginRegistrar() {
+     }
+ }
+ 
++@OptIn(K1Deprecation::class, MessageCollectorAccess::class)
+ public fun CompilerPluginRegistrar.ExtensionStorage.registerKineticaCompilerExtensions(
+     configuration: CompilerConfiguration,
+ ) {
+diff --git a/kinetica-compiler/src/KineticaDiagnosticReporter.kt b/kinetica-compiler/src/KineticaDiagnosticReporter.kt
+index 93ce28e..4d565c5 100644
+--- a/kinetica-compiler/src/KineticaDiagnosticReporter.kt
++++ b/kinetica-compiler/src/KineticaDiagnosticReporter.kt
+@@ -5,8 +5,10 @@ import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
+ import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSourceLocation
+ import org.jetbrains.kotlin.config.CommonConfigurationKeys
+ import org.jetbrains.kotlin.config.CompilerConfiguration
++import org.jetbrains.kotlin.config.MessageCollectorAccess
+ 
+ public object KineticaDiagnosticReporter {
++    @OptIn(MessageCollectorAccess::class)
+     public fun report(
+         configuration: CompilerConfiguration,
+         diagnostics: List<CompilerDiagnostic>,
+diff --git a/kinetica-compiler/src/KineticaFirExtension.kt b/kinetica-compiler/src/KineticaFirExtension.kt
+index 66e2c00..5fc93c4 100644
+--- a/kinetica-compiler/src/KineticaFirExtension.kt
++++ b/kinetica-compiler/src/KineticaFirExtension.kt
+@@ -386,7 +386,7 @@ internal class KineticaFirCheckersExtension(
+     }
+ 
+     override val declarationCheckers: DeclarationCheckers = object : DeclarationCheckers() {
+-        override val simpleFunctionCheckers: Set<FirDeclarationChecker<FirNamedFunction>> = buildSet {
++        override val namedFunctionCheckers: Set<FirDeclarationChecker<FirNamedFunction>> = buildSet {
+             // Soundness: local @UiComponent functions can never be framed by IR, so the
+             // declaration rule is active in every checks mode.
+             add(KineticaLocalComponentDeclarationChecker())
+diff --git a/kinetica-compiler/src/KineticaFramePolicy.kt b/kinetica-compiler/src/KineticaFramePolicy.kt
+index d6b1957..f4a3293 100644
+--- a/kinetica-compiler/src/KineticaFramePolicy.kt
++++ b/kinetica-compiler/src/KineticaFramePolicy.kt
+@@ -119,7 +119,7 @@ internal object KineticaFramePolicy {
+      * `kotlin` package functions whose lambdas run at most once, in place. This is the
+      * shared FALLBACK for callees without a usable `callsInPlace` contract verdict (the
+      * contract-derived verdicts travel FIR→IR through `SingleRunOracle` instead).
+-     * `runCatching` is listed because the pinned stdlib (2.4.10) declares no contract on
++     * `runCatching` is listed because the pinned stdlib declares no contract on
+      * it, yet it is semantically a `try` block — single-run by construction. Both
+      * overloads (top-level and `T.runCatching`) live in package `kotlin`.
+      */
+diff --git a/kinetica-compiler/src/KineticaSourceModel.kt b/kinetica-compiler/src/KineticaSourceModel.kt
+index 382cb4d..0dd64ea 100644
+--- a/kinetica-compiler/src/KineticaSourceModel.kt
++++ b/kinetica-compiler/src/KineticaSourceModel.kt
+@@ -1,13 +1,15 @@
+ package io.heapy.kinetica.compiler
+ 
++import org.jetbrains.kotlin.K1Deprecation
+ import org.jetbrains.kotlin.config.CommonConfigurationKeys
+ import org.jetbrains.kotlin.config.CompilerConfiguration
+ import org.jetbrains.kotlin.config.hmppModuleStructure
+ import org.jetbrains.kotlin.extensions.ProcessSourcesBeforeCompilingExtension
+ import org.jetbrains.kotlin.psi.KtFile
++import org.jetbrains.kotlin.psi.KtImplementationDetail
+ import org.jetbrains.kotlin.psi.KtPsiFactory
+-import org.jetbrains.kotlin.resolve.multiplatform.hmppModuleName
+-import org.jetbrains.kotlin.resolve.multiplatform.isCommonSource
++import org.jetbrains.kotlin.psi.hmppModuleName
++import org.jetbrains.kotlin.psi.isCommonSource
+ 
+ public data class KineticaCompilerPluginConfiguration(
+     val moduleId: String,
+@@ -923,6 +925,7 @@ public class KineticaComponentSourceTransformer(
+     }
+ }
+ 
++@OptIn(K1Deprecation::class, KtImplementationDetail::class)
+ public class KineticaProcessSourcesExtension(
+     private val pluginConfiguration: KineticaCompilerPluginConfiguration,
+ ) : ProcessSourcesBeforeCompilingExtension {
+diff --git a/kinetica-render-core/module.yaml b/kinetica-render-core/module.yaml
+index 2b4c4f4..3286a04 100644
+--- a/kinetica-render-core/module.yaml
++++ b/kinetica-render-core/module.yaml
+@@ -1,6 +1,6 @@
+ product:
+   type: kmp/lib
+-  platforms: [jvm, android, js, wasmJs, macosArm64, linuxX64]
++  platforms: [jvm, macosArm64]
+ 
+ apply:
+   - ../common.module-template.yaml
+diff --git a/kinetica-runtime/module.yaml b/kinetica-runtime/module.yaml
+index f59cbfa..65c9d92 100644
+--- a/kinetica-runtime/module.yaml
++++ b/kinetica-runtime/module.yaml
+@@ -1,6 +1,6 @@
+ product:
+   type: kmp/lib
+-  platforms: [jvm, android, js, wasmJs, macosArm64, linuxX64]
++  platforms: [jvm, macosArm64]
+ 
+ apply:
+   - ../common.module-template.yaml
+diff --git a/plugins/kinetica-compiler-local/plugin.yaml b/plugins/kinetica-compiler-local/plugin.yaml
+index b20014a..6246348 100644
+--- a/plugins/kinetica-compiler-local/plugin.yaml
++++ b/plugins/kinetica-compiler-local/plugin.yaml
+@@ -6,7 +6,7 @@ tasks:
+         kind: jar
+       group: io.heapy.kinetica
+       artifact: kinetica-compiler
+-      version: 0.4.0
++      version: 0.5.0-kuatu.6-local
+       stampDir: ${taskOutputDir}
+ 
+ generated:
+diff --git a/publish.module-template.yaml b/publish.module-template.yaml
+index 502036f..8bb6c25 100644
+--- a/publish.module-template.yaml
++++ b/publish.module-template.yaml
+@@ -9,7 +9,7 @@ settings:
+   publishing:
+     enabled: true
+     group: io.heapy.kinetica
+-    version: 0.4.0
++    version: 0.5.0-kuatu.6-local
+     publishSources: true
+     pom:
+       url: https://github.com/Heapy/kinetica
